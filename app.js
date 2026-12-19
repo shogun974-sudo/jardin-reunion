@@ -45,6 +45,7 @@ const icon = {
   mic: '<svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>',
   leaf: '<svg viewBox="0 0 24 24"><path d="M12 21V11"/><path d="M12 11c0-4 3-7 8-7 0 5-3 8-8 7Z"/><path d="M12 14c0-3-2.5-5.5-7-5.5 0 4 2.5 6.5 7 5.5Z"/></svg>',
   drop: '<svg viewBox="0 0 24 24"><path d="M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11Z"/></svg>',
+  image: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-9 9"/></svg>',
   x: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>',
   plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
   back: '<svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>',
@@ -241,34 +242,46 @@ function listen({ onInterim, onFinal, onEnd }) {
 // ---------- Sélecteur de photos réutilisable ----------
 function photoPicker(container, { max = 5, organs = true } = {}) {
   const items = [];
-  const input = document.createElement('input');
-  input.type = 'file'; input.accept = 'image/*'; input.multiple = true; input.hidden = true;
-  container.after(input);
+  // Deux entrées : l'appareil photo (capture) et la galerie. Sur Android, « capture » sans « multiple » ouvre directement l'appareil photo.
+  const mk = (camera) => {
+    const i = document.createElement('input');
+    i.type = 'file'; i.accept = 'image/*'; i.hidden = true;
+    if (camera) i.setAttribute('capture', 'environment'); else i.multiple = true;
+    container.after(i); return i;
+  };
+  const cam = mk(true); const gal = mk(false);
   const organOpts = [['auto', 'Auto'], ['leaf', 'Feuille'], ['flower', 'Fleur'], ['fruit', 'Fruit'], ['bark', 'Écorce']];
+  const buttons = (big) => `<div class="pick-btns${big ? ' big' : ''}">
+      <button class="btn" data-cam>${icon.camera} Photo</button>
+      <button class="btn secondary" data-gal>${icon.image} Galerie</button></div>`;
+  function bind() {
+    $$('[data-cam]', container).forEach((b) => b.onclick = () => cam.click());
+    $$('[data-gal]', container).forEach((b) => b.onclick = () => gal.click());
+  }
   function render() {
     if (!items.length) {
-      container.innerHTML = `<div class="dropzone" role="button" tabindex="0">${icon.camera}<b>Prendre ou choisir une photo</b><span class="small">Jusqu'à ${max} photos de la même plante. Une fleur ou une feuille bien nette, c'est l'idéal.</span></div>`;
-      $('.dropzone', container).onclick = () => input.click();
-      return;
+      container.innerHTML = `<div class="dropzone">${icon.camera}<b>Photographie la plante</b><span class="small">Jusqu'à ${max} photos de la même plante. Une fleur ou une feuille bien nette, c'est l'idéal.</span>${buttons(true)}</div>`;
+      bind(); return;
     }
     container.innerHTML = `<div class="photos">${items.map((it, i) => `
       <div class="photo"><img src="${it.dataUrl}" alt="Photo ${i + 1}">
         <button class="rm" data-i="${i}" aria-label="Retirer">${icon.x}</button>
         ${organs ? `<select data-i="${i}" aria-label="Organe photographié">${organOpts.map(([v, l]) => `<option value="${v}" ${it.organ === v ? 'selected' : ''}>${l}</option>`).join('')}</select>` : ''}
-      </div>`).join('')}
-      ${items.length < max ? `<button class="photo add" aria-label="Ajouter une photo">${icon.plus}</button>` : ''}</div>`;
+      </div>`).join('')}</div>
+      ${items.length < max ? `<div style="margin-top:10px">${buttons(false)}</div>` : ''}`;
     $$('.rm', container).forEach((b) => b.onclick = () => { items.splice(+b.dataset.i, 1); render(); });
     $$('select', container).forEach((s) => s.onchange = () => { items[+s.dataset.i].organ = s.value; });
-    const add = $('.add', container); if (add) add.onclick = () => input.click();
+    bind();
   }
-  input.onchange = async () => {
+  const onPick = (input) => async () => {
     for (const f of [...input.files].slice(0, max - items.length)) {
       try { const c = await compress(f); items.push({ ...c, organ: 'auto' }); } catch { toast('Impossible de lire cette image.'); }
     }
     input.value = ''; render();
   };
+  cam.onchange = onPick(cam); gal.onchange = onPick(gal);
   render();
-  return { items, open: () => input.click() };
+  return { items, open: () => cam.click() };
 }
 
 // ---------- Vues ----------
