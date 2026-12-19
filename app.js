@@ -584,8 +584,8 @@ views.reglages = () => {
     <details class="help"><summary>Où la trouver ?</summary><p class="small">Sur <a href="https://my.plantnet.org/settings/api-key" target="_blank" rel="noopener">my.plantnet.org › Réglages › Clé API</a> : « Copier ». Coche « exposez ma clé API » et ajoute le domaine <code>${esc(location.origin)}</code>.</p></details>
     <label class="field" style="margin-top:14px"><span>Clé Gemini (Google AI Studio)</span><input type="password" id="gk" value="${esc(s.geminiKey)}" autocomplete="off" placeholder="Colle ta clé ici"></label>
     <details class="help"><summary>Où la trouver ?</summary><p class="small">Sur <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> : « Créer une clé API », gratuite, sans carte bancaire.</p></details>
-    <div class="grid-2" style="margin-top:14px">
-      <label class="field"><span>Flore</span><select id="project"><option value="k-western-indian-ocean" ${s.project === 'k-western-indian-ocean' ? 'selected' : ''}>Océan Indien</option><option value="all" ${s.project === 'all' ? 'selected' : ''}>Monde entier</option></select></label>
+    <div style="margin-top:14px">
+      <label class="field"><span>Flore</span><select id="project"><option value="k-western-indian-ocean" ${s.project === 'k-western-indian-ocean' ? 'selected' : ''}>Océan Indien occidental (Réunion)</option><option value="all" ${s.project === 'all' ? 'selected' : ''}>Monde entier</option></select></label>
       <label class="field"><span>Modèle IA</span><select id="model">${[...new Set([s.model, ...DEFAULT_MODELS])].map((m) => `<option ${m === s.model ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select></label>
     </div>
     <div class="row" style="flex-wrap:wrap">
