@@ -112,24 +112,36 @@ function season(d = new Date()) {
   };
 }
 
+// fetch avec délai maximum : jamais d'attente infinie
+async function fetchT(url, opts = {}, ms = 60000) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), ms);
+  try { return await fetch(url, { ...opts, signal: ctl.signal }); }
+  catch (e) { if (e.name === 'AbortError') throw new Error(`pas de réponse après ${Math.round(ms / 1000)} s`); throw e; }
+  finally { clearTimeout(t); }
+}
+
 // ---------- API Pl@ntNet ----------
-async function plantnet(path, { files = [], organs = [], params = {} } = {}) {
+async function plantnet(path, { files = [], organs = [], params = {}, field = 'images' } = {}) {
   const s = settings();
   if (!s.plantnetKey) throw new Error('Ajoute ta clé Pl@ntNet dans les Réglages.');
   const q = new URLSearchParams({ 'api-key': s.plantnetKey, lang: 'fr', ...params });
   const opts = {};
   if (files.length) {
     const fd = new FormData();
-    files.forEach((f, i) => { fd.append('images', f, `photo${i + 1}.jpg`); fd.append('organs', organs[i] || 'auto'); });
+    files.forEach((f, i) => { fd.append(field, f, `photo${i + 1}.jpg`); fd.append('organs', organs[i] || 'auto'); });
     opts.method = 'POST'; opts.body = fd;
   }
   let r;
-  try { r = await fetch(`${PLANTNET}${path}?${q}`, opts); }
-  catch { throw new Error('Pl@ntNet injoignable (réseau, ou domaine non autorisé pour la clé).'); }
+  try { r = await fetchT(`${PLANTNET}${path}?${q}`, opts, 45000); }
+  catch (e) { throw new Error(/réponse/.test(e.message) ? `Pl@ntNet : ${e.message}.` : 'Pl@ntNet injoignable (réseau, ou domaine non autorisé pour la clé).'); }
   if (r.status === 404) return { results: [], notFound: true };
   if (r.status === 401 || r.status === 403) throw new Error('Clé Pl@ntNet refusée : vérifie la clé et le domaine autorisé.');
   if (r.status === 429) throw new Error('Quota Pl@ntNet du jour atteint (500 par jour).');
-  if (!r.ok) throw new Error(`Pl@ntNet a répondu ${r.status}.`);
+  if (!r.ok) {
+    const j = await r.json().catch(() => ({}));
+    const err = new Error(`Pl@ntNet a répondu ${r.status}${j.message ? ` : ${j.message}` : ''}.`); err.status = r.status; throw err;
+  }
   const data = await r.json();
   if (typeof data.remainingIdentificationRequests === 'number') store.set('quota', { n: data.remainingIdentificationRequests, t: Date.now() });
   return data;
@@ -151,7 +163,7 @@ Règles :
 - Signale les plantes envahissantes à La Réunion (liste des espèces exotiques envahissantes) quand c'est pertinent.`;
 }
 
-async function gemini({ prompt, images = [], history = [], maxTokens = 1400 }) {
+async function gemini({ prompt, images = [], history = [], maxTokens = 4000 }) {
   const s = settings();
   if (!s.geminiKey) throw new Error('Ajoute ta clé Gemini dans les Réglages.');
   const parts = [{ text: prompt }];
@@ -159,17 +171,17 @@ async function gemini({ prompt, images = [], history = [], maxTokens = 1400 }) {
   const body = {
     system_instruction: { parts: [{ text: systemPrompt() }] },
     contents: [...history, { role: 'user', parts }],
-    generationConfig: { temperature: 0.5, maxOutputTokens: maxTokens },
+    generationConfig: { maxOutputTokens: maxTokens },
   };
   const models = [...new Set([s.model, ...DEFAULT_MODELS].filter(Boolean))];
   let lastErr;
   for (const m of models) {
     let r;
     try {
-      r = await fetch(`${GEMINI}/models/${encodeURIComponent(m)}:generateContent`, {
+      r = await fetchT(`${GEMINI}/models/${encodeURIComponent(m)}:generateContent`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': s.geminiKey }, body: JSON.stringify(body),
-      });
-    } catch { lastErr = new Error('Gemini injoignable (réseau).'); continue; }
+      }, images.length ? 90000 : 60000);
+    } catch (e) { lastErr = new Error(/réponse/.test(e.message) ? `Gemini (${m}) : ${e.message}.` : 'Gemini injoignable (réseau).'); continue; }
     if (r.status === 400 || r.status === 401 || r.status === 403) {
       const j = await r.json().catch(() => ({}));
       const msg = j?.error?.message || '';
@@ -180,8 +192,12 @@ async function gemini({ prompt, images = [], history = [], maxTokens = 1400 }) {
     if (r.status === 404) { lastErr = new Error(`Modèle ${m} introuvable.`); continue; }
     if (!r.ok) { lastErr = new Error(`Gemini a répondu ${r.status}.`); continue; }
     const j = await r.json();
-    const text = j?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
-    if (!text) { lastErr = new Error('Réponse vide de Gemini.'); continue; }
+    const cand = j?.candidates?.[0];
+    const text = cand?.content?.parts?.filter((p) => !p.thought).map((p) => p.text || '').join('') || '';
+    if (!text) {
+      const why = j?.promptFeedback?.blockReason || cand?.finishReason || 'inconnue';
+      lastErr = new Error(`Réponse vide de Gemini (${m}, raison : ${why}).`); continue;
+    }
     if (m !== s.model) toast(`Réponse via ${m} (modèle principal indisponible).`);
     return text;
   }
@@ -240,8 +256,19 @@ function listen({ onInterim, onFinal, onEnd }) {
 }
 
 // ---------- Sélecteur de photos réutilisable ----------
-function photoPicker(container, { max = 5, organs = true } = {}) {
+function photoPicker(container, { max = 5, organs = true, key = 'photos' } = {}) {
+  // Les photos sont aussi gardées en mémoire de session : sur Android, Chrome recharge parfois la page
+  // au retour de l'appareil photo, et sans ça la photo serait perdue.
+  const skey = 'jr.pick.' + key;
   const items = [];
+  try {
+    for (const it of JSON.parse(sessionStorage.getItem(skey) || '[]')) {
+      const bin = atob(it.dataUrl.split(',')[1]); const u8 = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+      items.push({ dataUrl: it.dataUrl, organ: it.organ, blob: new Blob([u8], { type: 'image/jpeg' }) });
+    }
+  } catch { /* rien à restaurer */ }
+  const persist = () => { try { sessionStorage.setItem(skey, JSON.stringify(items.map(({ dataUrl, organ }) => ({ dataUrl, organ })))); } catch { /* mémoire pleine : tant pis */ } };
   // Deux entrées : l'appareil photo (capture) et la galerie. Sur Android, « capture » sans « multiple » ouvre directement l'appareil photo.
   const mk = (camera) => {
     const i = document.createElement('input');
@@ -269,19 +296,19 @@ function photoPicker(container, { max = 5, organs = true } = {}) {
         ${organs ? `<select data-i="${i}" aria-label="Organe photographié">${organOpts.map(([v, l]) => `<option value="${v}" ${it.organ === v ? 'selected' : ''}>${l}</option>`).join('')}</select>` : ''}
       </div>`).join('')}</div>
       ${items.length < max ? `<div style="margin-top:10px">${buttons(false)}</div>` : ''}`;
-    $$('.rm', container).forEach((b) => b.onclick = () => { items.splice(+b.dataset.i, 1); render(); });
-    $$('select', container).forEach((s) => s.onchange = () => { items[+s.dataset.i].organ = s.value; });
+    $$('.rm', container).forEach((b) => b.onclick = () => { items.splice(+b.dataset.i, 1); persist(); render(); });
+    $$('select', container).forEach((s) => s.onchange = () => { items[+s.dataset.i].organ = s.value; persist(); });
     bind();
   }
   const onPick = (input) => async () => {
     for (const f of [...input.files].slice(0, max - items.length)) {
       try { const c = await compress(f); items.push({ ...c, organ: 'auto' }); } catch { toast('Impossible de lire cette image.'); }
     }
-    input.value = ''; render();
+    input.value = ''; persist(); render();
   };
   cam.onchange = onPick(cam); gal.onchange = onPick(gal);
   render();
-  return { items, open: () => cam.click() };
+  return { items, open: () => cam.click(), clear: () => { items.length = 0; persist(); render(); } };
 }
 
 // ---------- Vues ----------
@@ -317,7 +344,7 @@ views.identifier = () => `
     <button class="btn block" id="go" style="margin-top:14px">${icon.leaf} Identifier</button></div>
   <div id="results"></div>`;
 views.identifier.mount = () => {
-  const picker = photoPicker($('#picker'));
+  const picker = photoPicker($('#picker'), { key: 'identifier' });
   const out = $('#results');
   $('#go').onclick = async () => {
     if (!picker.items.length) return picker.open();
@@ -396,7 +423,12 @@ views.soigner = () => {
   <div id="results" style="margin-top:16px"></div>`;
 };
 views.soigner.mount = () => {
-  const picker = photoPicker($('#picker'), { organs: false });
+  const picker = photoPicker($('#picker'), { organs: false, key: 'soigner' });
+  ['plant', 'symptoms'].forEach((id) => {
+    const el = $('#' + id); const k = 'jr.soigner.' + id;
+    if (!el.value) el.value = sessionStorage.getItem(k) || '';
+    el.addEventListener('input', () => sessionStorage.setItem(k, el.value));
+  });
   let rec = null;
   $('#dictate').onclick = () => {
     const ta = $('#symptoms'); const base = ta.value ? ta.value.trim() + ' ' : '';
@@ -408,27 +440,38 @@ views.soigner.mount = () => {
     const symptoms = $('#symptoms').value.trim(); const plant = $('#plant').value.trim();
     if (!picker.items.length && !symptoms) return toast('Ajoute une photo ou décris le problème.');
     const s = settings(); const out = $('#results'); const btn = $('#go');
+    if (!s.geminiKey && !s.plantnetKey) return toast('Ajoute tes clés dans les Réglages.');
     btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Diagnostic en cours…';
-    out.innerHTML = '<div class="skeleton"></div><div class="skeleton" style="height:220px"></div>';
+    const step = (txt) => `<div class="card row small muted" id="step"><span class="spinner" style="color:var(--leaf)"></span><span>${txt}</span></div>`;
+    out.innerHTML = step(picker.items.length && s.plantnetKey ? 'Pl@ntNet examine les photos…' : 'L\'assistant analyse…');
+    out.scrollIntoView({ behavior: 'smooth', block: 'start' });
     let pnHtml = ''; let hints = '';
     if (picker.items.length && s.plantnetKey) {
+      const files = picker.items.map((i) => i.blob);
       try {
-        const d = await plantnet('/v2/diseases/identify', { files: picker.items.map((i) => i.blob), params: { 'nb-results': '4' } });
+        let d;
+        try { d = await plantnet('/v2/diseases/identify', { files, params: { 'nb-results': '4' } }); }
+        catch (e) { if (e.status === 400) d = await plantnet('/v2/diseases/identify', { files, field: 'image', params: { 'nb-results': '4' } }); else throw e; }
         if (d.results?.length) {
           hints = d.results.slice(0, 3).map((r) => `${r.description || r.name} (${Math.round(r.score * 100)} %)`).join(' ; ');
           pnHtml = `<div class="card"><div class="source"><span class="badge lagoon">Pl@ntNet</span><span class="tiny">pistes à confirmer</span></div>` +
             d.results.map((r) => { const p = Math.round(r.score * 100); return `<div style="margin-bottom:10px"><div class="row between"><b>${esc(r.description || r.name)}</b><span class="small muted">${p} %</span></div><div class="meter ${p >= 50 ? '' : p >= 20 ? 'mid' : 'low'}"><i style="width:${Math.max(p, 3)}%"></i></div><span class="tiny">Code EPPO : ${esc(r.name)}</span></div>`; }).join('') + '</div>';
-        } else pnHtml = '<div class="card small muted">Pl@ntNet ne reconnaît pas de maladie connue sur cette photo (sa liste est limitée).</div>';
+        } else pnHtml = '<div class="card small muted">Pl@ntNet ne reconnaît pas de maladie de sa liste sur ces photos (elle est surtout faite pour les cultures d\'Europe).</div>';
       } catch (e) { pnHtml = `<div class="card small muted">Pl@ntNet : ${esc(e.message)}</div>`; }
     }
-    out.innerHTML = pnHtml + '<div class="skeleton" style="height:220px"></div>';
+    if (!s.geminiKey) {
+      out.innerHTML = pnHtml + '<div class="card small">Ajoute ta clé Gemini dans les Réglages pour avoir le diagnostic détaillé et les traitements.</div>';
+      btn.disabled = false; btn.innerHTML = `${icon.heart} Lancer le diagnostic`; return;
+    }
+    out.innerHTML = pnHtml + step('L\'assistant examine les photos et prépare les traitements (jusqu\'à 1 minute)…');
     try {
       const t = await gemini({
         images: picker.items.slice(0, 3).map((i) => i.dataUrl),
         prompt: `Diagnostique le problème de cette plante${plant ? ` (« ${plant} »)` : ''} dans mon jardin à La Réunion.
 ${symptoms ? `Ce que j'observe : ${symptoms}` : ''}
 ${hints ? `Pistes de Pl@ntNet (fiabilité variable, souvent faites pour les cultures d'Europe) : ${hints}` : ''}
-${picker.items.length ? 'Analyse attentivement les photos jointes.' : ''}
+${picker.items.length ? 'Analyse attentivement les photos jointes. Si la photo ne permet pas de conclure, dis-le et indique quelle photo prendre.' : ''}
+
 Structure exactement avec ces titres Markdown de niveau 3 :
 ### Diagnostic probable
 (nom courant + nom scientifique du ravageur ou de la maladie, ou carence/excès d'eau/coup de soleil ; ton niveau de confiance)
@@ -445,7 +488,8 @@ Sois concis et pratique.`,
         <p class="tiny" style="text-align:center">Diagnostic indicatif : observe bien avant de traiter.</p>`;
       $('#read').onclick = () => speak(t);
     } catch (e) {
-      out.innerHTML = pnHtml + `<div class="card">${icon.alert}<p>${esc(e.message)}</p></div>`;
+      out.innerHTML = pnHtml + `<div class="card"><div class="row" style="color:var(--hibiscus)">${icon.alert}<b>Le diagnostic n'a pas abouti</b></div><p class="small" style="margin-top:8px">${esc(e.message)}</p><button class="btn small secondary" id="retry">Réessayer</button></div>`;
+      $('#retry').onclick = () => $('#go').click();
     } finally { btn.disabled = false; btn.innerHTML = `${icon.heart} Lancer le diagnostic`; }
   };
 };
@@ -490,7 +534,7 @@ views.assistant.mount = () => {
     box.insertAdjacentHTML('beforeend', '<div class="bubble bot" id="typing"><span class="spinner"></span></div>');
     window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
     try {
-      const t = await gemini({ prompt: q + '\n\n(Réponds de façon courte et orale : 3 à 6 phrases ou une petite liste, sauf si je demande du détail.)', history: prev, maxTokens: 700 });
+      const t = await gemini({ prompt: q + '\n\n(Réponds de façon courte et orale : 3 à 6 phrases ou une petite liste, sauf si je demande du détail.)', history: prev, maxTokens: 1500 });
       chat.history.push({ role: 'model', parts: [{ text: t }] });
       store.set('chat', chat.history.slice(-30));
       render();
@@ -616,7 +660,7 @@ views.reglages = () => {
       <input type="file" id="importFile" accept="application/json" hidden>
     </div>
   </div>
-  <p class="tiny" style="text-align:center">Jardin Réunion · v0.1 · Pl@ntNet + Gemini</p>`;
+  <p class="tiny" style="text-align:center">Jardin Réunion · v0.2 · Pl@ntNet + Gemini</p>`;
 };
 views.reglages.mount = () => {
   const read = () => ({ ...settings(), plantnetKey: $('#pk').value.trim(), geminiKey: $('#gk').value.trim(), model: $('#model').value, project: $('#project').value, zone: $('#zone').value, cote: $('#cote').value });
@@ -639,7 +683,7 @@ views.reglages.mount = () => {
         const found = list.find((p) => (p.id || p.projectId || p.name) === s.project);
         return `OK${list.length ? ` · ${list.length} flores` : ''}${s.project !== 'all' ? (found ? ` · flore « ${esc(found.title || found.name || s.project)} » trouvée` : ' · flore océan Indien non listée') : ''}`;
       })(),
-      (async () => { await gemini({ prompt: 'Réponds juste « OK ».', maxTokens: 20 }); return `OK · modèle ${esc(settings().model)}`; })(),
+      (async () => { await gemini({ prompt: 'Réponds juste « OK ».', maxTokens: 200 }); return `OK · modèle ${esc(settings().model)}`; })(),
     ]);
     const fmt = (name, r) => r.status === 'fulfilled' ? line('ok', `${name} : ${r.value}`) : line('err', `${name} : ${esc(r.reason?.message === 'Failed to fetch' ? 'appel bloqué (domaine non autorisé ou réseau)' : r.reason?.message || 'erreur')}`);
     status.innerHTML = fmt('Pl@ntNet', res[0]) + fmt('Gemini', res[1]) + voice;

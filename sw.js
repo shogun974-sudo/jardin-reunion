@@ -1,5 +1,5 @@
 // Cache de l'appli pour un démarrage rapide et hors ligne (les appels API ne sont jamais mis en cache).
-const CACHE = 'jardin-v2';
+const CACHE = 'jardin-v4';
 const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL))); self.skipWaiting(); });
 self.addEventListener('activate', (e) => {
